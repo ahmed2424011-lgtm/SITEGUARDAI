@@ -286,6 +286,39 @@
       white-space: pre-wrap;
     }
 
+    .telemetry-card {
+      grid-column: 1 / -1;
+      padding: 20px;
+    }
+
+    .telemetry-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    .telemetry-item {
+      min-width: 0;
+      padding: 11px 12px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: rgba(255,255,255,.018);
+    }
+
+    .telemetry-item span {
+      display: block;
+      overflow-wrap: anywhere;
+      color: var(--muted);
+      font-size: 11px;
+      margin-bottom: 5px;
+    }
+
+    .telemetry-item strong {
+      display: block;
+      overflow-wrap: anywhere;
+      font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
     .recording {
       grid-column: 1 / -1;
       display: flex;
@@ -331,6 +364,7 @@
       .details-card { grid-template-columns: 1fr; }
       .history { border-left: 0; border-top: 1px solid var(--line); }
       .recording { align-items: flex-start; flex-direction: column; }
+      .telemetry-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     }
 
     @media (max-width: 520px) {
@@ -339,6 +373,7 @@
       .connection { min-width: 0; max-width: 150px; text-align: right; }
       .status-meta { grid-template-columns: 1fr; }
       #info { grid-template-columns: 1fr; }
+      .telemetry-grid { grid-template-columns: 1fr 1fr; }
       .status-row { align-items: flex-start; }
       .status-icon { width: 48px; height: 48px; }
     }
@@ -410,6 +445,16 @@
         </div>
       </article>
 
+      <article class="card telemetry-card">
+        <div class="card-heading">
+          <h2>Complete sensor payload</h2>
+          <span class="badge" id="payload-time">Waiting for Pico W</span>
+        </div>
+        <div id="telemetry" class="telemetry-grid">
+          <div class="telemetry-item"><span>Connection</span><strong>Waiting for sensor data…</strong></div>
+        </div>
+      </article>
+
       <article class="card recording">
         <div>
           <div class="eyebrow" style="margin-bottom:10px">Training recorder</div>
@@ -432,18 +477,19 @@
     const TOPIC = "SITEGUARDAI";
     const NAMES = ["SAFE", "WARNING", "DANGER", "EXTREME DANGER"];
     const COLORS = ["#35c878", "#f4bd50", "#f58a45", "#ef5b67"];
-    const ICONS = ["&#10003;", "!", "&#9888;", "&#9888;"];
+    const ICONS = ["OK", "!", "!", "!"];
     const $ = id => document.getElementById(id);
 
     let last = 0;
-    let shown = -1;
+    let shown = "";
     let label = null;
     let rows = [];
+    let brokerConnected = false;
 
     function setStatus(text, color, icon) {
       $("status").textContent = text;
       $("status-card").style.setProperty("--status-color", color);
-      $("status-icon").innerHTML = icon || "--";
+      $("status-icon").textContent = icon || "--";
       $("status-icon").style.setProperty("--status-color", color);
     }
 
@@ -452,30 +498,81 @@
       $("link").textContent = text;
     }
 
+    function statusName(value) {
+      if (Number.isInteger(value)) return NAMES[value] || "UNKNOWN";
+      return typeof value === "string" && value ? value.toUpperCase() : "--";
+    }
+
+    function renderTelemetry(data) {
+      const entries = [];
+      function collect(value, prefix) {
+        Object.entries(value).forEach(([key, item]) => {
+          const name = prefix ? prefix + "." + key : key;
+          if (item && typeof item === "object" && !Array.isArray(item)) {
+            collect(item, name);
+          } else {
+            entries.push([name, item === null ? "--" :
+              typeof item === "object" ? JSON.stringify(item) : String(item)]);
+          }
+        });
+      }
+      collect(data, "");
+      const grid = $("telemetry");
+      grid.replaceChildren();
+      entries.forEach(([name, value]) => {
+        const item = document.createElement("div");
+        item.className = "telemetry-item";
+        const title = document.createElement("span");
+        title.textContent = name.replaceAll("_", " ");
+        const reading = document.createElement("strong");
+        reading.textContent = value;
+        item.append(title, reading);
+        grid.append(item);
+      });
+    }
+
     const client = mqtt.connect("wss://broker.hivemq.com:8884/mqtt", {
       reconnectPeriod: 2500,
       connectTimeout: 10000
     });
 
     client.on("connect", () => {
-      setConnection("connected", "Connected to broker");
-      client.subscribe(TOPIC, { qos: 0 });
+      brokerConnected = true;
+      setConnection("connected", "Broker connected · waiting for Pico");
+      client.subscribe(TOPIC, { qos: 0 }, error => {
+        if (error) setConnection("disconnected", "Topic subscription failed");
+      });
     });
 
-    client.on("reconnect", () => setConnection("", "Reconnecting"));
-    client.on("close", () => setConnection("disconnected", "Disconnected"));
-    client.on("error", () => setConnection("disconnected", "Connection error"));
+    client.on("reconnect", () => {
+      brokerConnected = false;
+      setConnection("", "Reconnecting to broker");
+    });
+    client.on("offline", () => {
+      brokerConnected = false;
+      setConnection("disconnected", "Broker offline");
+    });
+    client.on("close", () => {
+      brokerConnected = false;
+      setConnection("disconnected", "Disconnected from broker");
+    });
+    client.on("error", () => setConnection("disconnected", "Broker connection error"));
 
     client.on("message", (topic, message) => {
+      if (topic !== TOPIC) return;
       let data;
       try {
         data = JSON.parse(message.toString());
       } catch {
         return;
       }
+      if (!data || typeof data !== "object" || Array.isArray(data)) return;
 
       last = Date.now();
-      $("last-update").textContent = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+      const receivedAt = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+      $("last-update").textContent = receivedAt;
+      $("payload-time").textContent = "Received " + receivedAt;
+      renderTelemetry(data);
 
       if (data.fault) {
         setStatus("SENSOR FAULT", "#ef5b67", "!");
@@ -483,16 +580,20 @@
         return;
       }
 
-      if (!NAMES[data.alarm]) return;
-
-      setStatus(NAMES[data.alarm], COLORS[data.alarm], ICONS[data.alarm]);
+      const currentStatus = statusName(data.status ?? data.alarm);
+      const statusLevel = NAMES.indexOf(currentStatus);
+      const color = COLORS[statusLevel] || "#5d8cff";
+      setStatus(currentStatus, color, ICONS[statusLevel] || "•");
       $("worker-id").textContent = data.id ? "Worker " + data.id : "Unknown worker";
-      $("tilt").textContent = data.tilt != null ? data.tilt + "°" : "--°";
+      const tilt = data.tilt != null ? data.tilt :
+        data.roll != null || data.pitch != null ?
+          Math.max(Math.abs(Number(data.roll) || 0), Math.abs(Number(data.pitch) || 0)).toFixed(1) : null;
+      $("tilt").textContent = tilt != null ? tilt + "°" : "--°";
       $("rotation").textContent = data.rot != null ? data.rot + "°/s" : "--°/s";
       $("acceleration").textContent = data.acc != null ? data.acc + " g" : "-- g";
-      $("rules").textContent = NAMES[data.rules] || "--";
-      $("ai").textContent = NAMES[data.ai] || "--";
-      $("location").textContent = NAMES[data.location] || "--";
+      $("rules").textContent = statusName(data.rules ?? data.motion);
+      $("ai").textContent = statusName(data.ai);
+      $("location").textContent = statusName(data.location);
       $("position").textContent = data.x != null && data.y != null ? data.x + ", " + data.y : "--";
       $("location-state").textContent = data.sim ? "Simulated" : "Live";
 
@@ -504,19 +605,23 @@
         $("dot").style.display = "none";
       }
 
-      if (data.alarm !== shown) {
-        shown = data.alarm;
+      if (currentStatus !== shown) {
+        shown = currentStatus;
         const entry = new Date().toLocaleString([], {
           month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit"
-        }) + "  Worker " + (data.id || "?") + "  " + NAMES[data.alarm];
+        }) + "  Worker " + (data.id || "?") + "  " + currentStatus;
         const log = $("log");
         log.textContent = (log.textContent === "No alerts recorded." ? "" : log.textContent + "\n") + entry;
         log.scrollTop = log.scrollHeight;
       }
 
       if (label !== null) {
-        rows.push([data.tilt, data.rot, Math.abs((data.acc || 1) - 1).toFixed(2), label].join(","));
-        $("count").textContent = rows.length + (rows.length === 1 ? " sample" : " samples");
+        const rotation = data.rot;
+        const acceleration = data.acc;
+        if (tilt != null && rotation != null && acceleration != null) {
+          rows.push([tilt, rotation, Math.abs(acceleration - 1).toFixed(2), label].join(","));
+          $("count").textContent = rows.length + (rows.length === 1 ? " sample" : " samples");
+        }
       }
     });
 
@@ -524,6 +629,9 @@
       if (last && Date.now() - last > 4000) {
         setStatus("NO DATA", "#91a0b5", "--");
         $("location-state").textContent = "Waiting";
+        $("payload-time").textContent = "No recent sensor message";
+      } else if (!last && brokerConnected) {
+        $("payload-time").textContent = "Broker connected; waiting for Pico";
       }
     }, 1000);
 
